@@ -5,9 +5,11 @@ from unittest.mock import Mock, call, patch, sentinel
 
 from tools.activity_graph import (
     ActivityChart,
+    Breakdown,
     ContributionCalendar,
     ContributionHistory,
     Curve,
+    Group,
     Point,
     _one_two_five,
     main,
@@ -30,6 +32,17 @@ def _page(issues_next=False, issue_cursor='IS1'):
         'pullRequestContributions': _connection(cursor='PR1'),
         'pullRequestReviewContributions': _connection(cursor='RV1'),
         'issueContributions': _connection(issues_next, issue_cursor),
+    }
+
+
+def _repository(name, private=False):
+    return {'nameWithOwner': name, 'isPrivate': private}
+
+
+def _items(name, total, private=False):
+    return {
+        'repository': _repository(name, private),
+        'contributions': {'totalCount': total},
     }
 
 
@@ -83,6 +96,7 @@ class MainTests(TestCase):
             t.ActivityChart.assert_called_once_with(
                 t.ContributionHistory.return_value.daily_totals,
                 t.ContributionHistory.return_value.series,
+                t.ContributionHistory.return_value.repository_counts,
             )
             t.Path.assert_called_once_with('chart.svg')
             t.Path.return_value.write_text.assert_called_once_with(
@@ -167,6 +181,17 @@ class ContributionHistoryTests(TestCase):
             },
         )
 
+    def test_repository_counts(t) -> None:
+        first = Mock(spec=['repository_counts'])
+        first.repository_counts = {'upstream/library': 2, 'alpha/tool': 1}
+        second = Mock(spec=['repository_counts'])
+        second.repository_counts = {'upstream/library': 3}
+        t.ch.calendars = (first, second)
+
+        ret = t.ch.repository_counts
+
+        t.assertEqual(ret, {'upstream/library': 5, 'alpha/tool': 1})
+
 
 class ContributionCalendarTests(TestCase):
     """Unit tests for tools.activity_graph.ContributionCalendar."""
@@ -222,8 +247,15 @@ class ContributionCalendarTests(TestCase):
                 'pullRequestContributions',
                 'pullRequestReviewContributions',
                 'issueContributions',
+                'pullRequestContributionsByRepository',
+                'pullRequestReviewContributionsByRepository',
+                'issueContributionsByRepository',
+                'isPrivate',
             ):
                 t.assertIn(field, body['query'])
+            t.assertRegex(
+                body['query'], r'contributions\(first: 100\) \{\s+totalCount\s'
+            )
 
         with t.subTest('follows the cursor of an unread connection'):
             t.cc = ContributionCalendar(
@@ -368,6 +400,54 @@ class ContributionCalendarTests(TestCase):
             ):
                 _ = t.cc.series
 
+    def test_repository_counts(t) -> None:
+        with t.subTest('sums the counts of each repository'):
+            t.cc._repository_contributions = (
+                (_repository('upstream/library'), 5),
+                (_repository('alpha/tool'), 1),
+                (_repository('upstream/library'), 3),
+            )
+
+            ret = t.cc.repository_counts
+
+            t.assertEqual(ret, {'upstream/library': 8, 'alpha/tool': 1})
+
+        with t.subTest('leaves out a private repository'):
+            t.cc._repository_contributions = (
+                (_repository('alpha/private', private=True), 4),
+                (_repository('alpha/tool'), 1),
+            )
+            t.cc.__dict__.pop('repository_counts', None)
+
+            ret = t.cc.repository_counts
+
+            t.assertEqual(ret, {'alpha/tool': 1})
+
+    def test__repository_contributions(t) -> None:
+        library = _repository('upstream/library')
+        private = _repository('alpha/private', private=True)
+        first = {
+            'commitContributionsByRepository': [
+                _items('upstream/library', 5),
+            ],
+            'pullRequestContributionsByRepository': [
+                _items('upstream/library', 2),
+            ],
+            'pullRequestReviewContributionsByRepository': [
+                _items('alpha/private', 3, private=True),
+            ],
+            'issueContributionsByRepository': [
+                _items('upstream/library', 1),
+            ],
+        }
+        t.cc.pages = (first, first)
+
+        ret = t.cc._repository_contributions
+
+        t.assertEqual(
+            ret, ((library, 5), (library, 2), (private, 3), (library, 1))
+        )
+
 
 class ActivityChartTests(TestCase):
     """Unit tests for tools.activity_graph.ActivityChart."""
@@ -376,6 +456,7 @@ class ActivityChartTests(TestCase):
         t.ac = ActivityChart(
             {'2026-09-02': 0, '2026-08-31': 6, '2026-09-01': 2},
             SERIES,
+            {'upstream/library': 3},
         )
 
     def test_ceiling(t) -> None:
@@ -524,6 +605,9 @@ class ActivityChartTests(TestCase):
             Point(880.0, 266.0, '2026-09-02', 0),
         )
         t.ac.points = total
+        t.ac._subtitle = 'subtitle'
+        t.ac._height = 330
+        t.ac._groups = ()
         t.ac.series_points = {
             'Commits': commits,
             'Pull requests': (),
@@ -605,6 +689,15 @@ class ActivityChartTests(TestCase):
             t.assertIn('>Total 8</text>', svg)
             t.assertIn('>Pull requests 2</text>', svg)
 
+        with t.subTest('a subtitle at the end of the title line'):
+            svg = t.ac.svg
+            t.assertIn(
+                '<text x="880" y="27" fill="#8b949e"'
+                ' font-family="Segoe UI, Helvetica, Arial, sans-serif"'
+                ' font-size="12" text-anchor="end">subtitle</text>',
+                svg,
+            )
+
         with t.subTest('gridlines carry round counts on the log scale'):
             t.ac.ceiling = 100
             t.ac._ticks = (0, 20, 100)
@@ -622,7 +715,10 @@ class ActivityChartTests(TestCase):
         with t.subTest('one day label in five'):
             curve.side_effect = None
             days = {f'2026-08-0{day}': 0 for day in range(1, 8)}
-            t.ac = ActivityChart(days, {name: days for name in SERIES})
+            t.ac = ActivityChart(days, {name: days for name in SERIES}, {})
+            t.ac._height = 330
+            t.ac._groups = ()
+            t.ac._subtitle = 'subtitle'
 
             svg = t.ac.svg
 
@@ -630,6 +726,198 @@ class ActivityChartTests(TestCase):
             t.assertIn('>08-06<', svg)
             t.assertIn('>08-07<', svg)
             t.assertNotIn('>08-03<', svg)
+
+        with t.subTest('a breakdown in two columns under the legend'):
+            long_name = 'upstream/' + 'x' * 42
+            open_source = Group(
+                'Open Source Contributions',
+                (('upstream/<library>', 1067), (long_name, 2)),
+            )
+            my_projects = Group(
+                'My Projects',
+                (('alpha/tool', 5), ('Private and other work', 3)),
+            )
+            t.ac.legend = (('Total', 0),)
+            t.ac._height = 502
+            t.ac._groups = (open_source, my_projects)
+            t.ac.__dict__.pop('svg', None)
+
+            svg = t.ac.svg
+
+            t.assertIn('viewBox="0 0 900 502" width="900" height="502"', svg)
+            t.assertLess(
+                svg.index('>Total 0</text>'),
+                svg.index('<line x1="44" y1="346"'),
+            )
+            t.assertIn(
+                '<line x1="44" y1="346" x2="880" y2="346"'
+                ' stroke="#8b949e" stroke-opacity="0.25"/>',
+                svg,
+            )
+            t.assertIn(
+                '<text x="44" y="378" fill="#8b949e"'
+                ' font-family="Segoe UI, Helvetica, Arial, sans-serif"'
+                ' font-size="15">Contributions by Project</text>',
+                svg,
+            )
+            t.assertIn('<g aria-label="Open Source Contributions">', svg)
+            t.assertIn(
+                f'<desc>upstream/&lt;library&gt;: 1067\n{long_name}: 2</desc>',
+                svg,
+            )
+            t.assertIn(
+                '<text x="44" y="410" fill="#8b949e"'
+                ' font-family="Segoe UI, Helvetica, Arial, sans-serif"'
+                ' font-size="13" font-weight="600">'
+                'Open Source Contributions</text>',
+                svg,
+            )
+            t.assertIn(
+                '<text x="44" y="434" fill="#8b949e"'
+                ' font-family="Segoe UI, Helvetica, Arial, sans-serif"'
+                ' font-size="12">upstream/&lt;library&gt;</text>',
+                svg,
+            )
+            t.assertIn(
+                '<text x="438" y="434" fill="#8b949e"'
+                ' font-family="Segoe UI, Helvetica, Arial, sans-serif"'
+                ' font-size="12" text-anchor="end"'
+                ' style="font-variant-numeric: tabular-nums">1,067</text>',
+                svg,
+            )
+            t.assertIn(
+                '<text x="44" y="458" fill="#8b949e"'
+                ' font-family="Segoe UI, Helvetica, Arial, sans-serif"'
+                ' font-size="12">upstream/' + 'x' * 33 + '…</text>',
+                svg,
+            )
+            t.assertIn(
+                '<text x="486" y="410" fill="#8b949e"'
+                ' font-family="Segoe UI, Helvetica, Arial, sans-serif"'
+                ' font-size="13" font-weight="600">My Projects</text>',
+                svg,
+            )
+            t.assertIn(
+                '<text x="486" y="458" fill="#8b949e"'
+                ' font-family="Segoe UI, Helvetica, Arial, sans-serif"'
+                ' font-size="12">Private and other work</text>',
+                svg,
+            )
+            t.assertIn(
+                '<text x="880" y="458" fill="#8b949e"'
+                ' font-family="Segoe UI, Helvetica, Arial, sans-serif"'
+                ' font-size="12" text-anchor="end"'
+                ' style="font-variant-numeric: tabular-nums">3</text>',
+                svg,
+            )
+
+        with t.subTest('one group takes the left column'):
+            t.ac._height = 478
+            t.ac._groups = (my_projects,)
+            t.ac.__dict__.pop('svg', None)
+
+            svg = t.ac.svg
+
+            t.assertIn(
+                '<text x="44" y="410" fill="#8b949e"'
+                ' font-family="Segoe UI, Helvetica, Arial, sans-serif"'
+                ' font-size="13" font-weight="600">My Projects</text>',
+                svg,
+            )
+            t.assertIn(
+                '<text x="438" y="458" fill="#8b949e"'
+                ' font-family="Segoe UI, Helvetica, Arial, sans-serif"'
+                ' font-size="12" text-anchor="end"'
+                ' style="font-variant-numeric: tabular-nums">3</text>',
+                svg,
+            )
+
+        with t.subTest('a long name is cut, then escaped'):
+            t.ac._height = 454
+            t.ac._groups = (Group('group', (('upstream/<' + 'x' * 40, 1),)),)
+            t.ac.__dict__.pop('svg', None)
+
+            svg = t.ac.svg
+
+            t.assertIn(
+                '<text x="44" y="434" fill="#8b949e"'
+                ' font-family="Segoe UI, Helvetica, Arial, sans-serif"'
+                ' font-size="12">upstream/&lt;' + 'x' * 32 + '…</text>',
+                svg,
+            )
+
+        with t.subTest('no breakdown without groups'):
+            t.ac._height = 330
+            t.ac._groups = ()
+            t.ac.__dict__.pop('svg', None)
+
+            svg = t.ac.svg
+
+            t.assertTrue(svg.endswith('>Total 0</text>\n</svg>\n'), svg[-60:])
+
+    @patch(f'{SRC}.LOGINS', ('alpha', 'beta'))
+    def test__subtitle(t) -> None:
+        ret = t.ac._subtitle
+        t.assertEqual(ret, 'Combined contributions of alpha and beta')
+
+    def test__total(t) -> None:
+        ret = t.ac._total
+        t.assertEqual(ret, 8)
+
+    @patch(f'{SRC}.Breakdown', autospec=True)
+    def test__groups(t, breakdown: Mock) -> None:
+        t.ac._total = 8
+        breakdown.return_value.groups = sentinel.groups
+
+        ret = t.ac._groups
+
+        t.assertEqual(ret, sentinel.groups)
+        breakdown.assert_called_once_with({'upstream/library': 3}, 8)
+
+    def test__height(t) -> None:
+        with t.subTest('the chart alone without groups'):
+            t.ac._tallest = 0
+            ret = t.ac._height
+            t.assertEqual(ret, 330)
+
+        with t.subTest('a line per row of the taller column'):
+            t.ac._tallest = 3
+            t.ac.__dict__.pop('_height', None)
+
+            ret = t.ac._height
+
+            t.assertEqual(ret, 502)
+
+    def test__tallest(t) -> None:
+        with t.subTest('the row count of the longer group'):
+            first = Group('first', (('alpha/tool', 1), ('alpha/site', 2)))
+            second = Group(
+                'second',
+                (('beta/notes', 1), ('beta/site', 2), ('beta/app', 3)),
+            )
+            t.ac._groups = (first, second)
+
+            ret = t.ac._tallest
+
+            t.assertEqual(ret, 3)
+
+        with t.subTest('zero without groups'):
+            t.ac._groups = ()
+            t.ac.__dict__.pop('_tallest', None)
+
+            ret = t.ac._tallest
+
+            t.assertEqual(ret, 0)
+
+    def test__fitted(t) -> None:
+        with t.subTest('a name of forty-three characters stays'):
+            name = 'upstream/' + 'x' * 34
+            ret = t.ac._fitted(name)
+            t.assertEqual(ret, name)
+
+        with t.subTest('a longer name ends in an ellipsis at forty-three'):
+            ret = t.ac._fitted('upstream/' + 'x' * 35)
+            t.assertEqual(ret, 'upstream/' + 'x' * 33 + '…')
 
     @patch(f'{SRC}.Curve', autospec=True)
     def test__total_path(t, curve: Mock) -> None:
@@ -715,6 +1003,190 @@ class CurveTests(TestCase):
         with t.subTest('a falling run keeps its sign'):
             ret = t.curve._tangent(-11.0, -1.0)
             t.assertEqual(ret, -3.0)
+
+
+class BreakdownTests(TestCase):
+    """Unit tests for tools.activity_graph.Breakdown."""
+
+    def setUp(t) -> None:  # pylint: disable=arguments-renamed
+        t.breakdown = Breakdown({'upstream/library': 3, 'alpha/tool': 2}, 8)
+
+    def test_groups(t) -> None:
+        open_source = Group('open source', (('upstream/library', 3),))
+        my_projects = Group('my projects', (('Private and other work', 3),))
+
+        with t.subTest('open source first, then my projects'):
+            t.breakdown._open_source = open_source
+            t.breakdown._my_projects = my_projects
+
+            ret = t.breakdown.groups
+
+            t.assertEqual(ret, (open_source, my_projects))
+
+        with t.subTest('an empty group left out'):
+            t.breakdown._open_source = Group('open source', ())
+            t.breakdown.__dict__.pop('groups', None)
+
+            ret = t.breakdown.groups
+
+            t.assertEqual(ret, (my_projects,))
+
+    def test__open_source(t) -> None:
+        t.breakdown._external = [('upstream/library', 9), ('other/tool', 2)]
+
+        ret = t.breakdown._open_source
+
+        t.assertEqual(
+            ret,
+            Group(
+                'Open Source Contributions',
+                (('upstream/library', 9), ('other/tool', 2)),
+            ),
+        )
+
+    def test__my_projects(t) -> None:
+        rest = ('Private and other work', 3)
+
+        with t.subTest('the rest row after the named rows'):
+            t.breakdown._owned = [('alpha/tool', 5), ('beta/notes', 1)]
+            t.breakdown._rest_rows = (rest,)
+
+            ret = t.breakdown._my_projects
+
+            t.assertEqual(
+                ret,
+                Group(
+                    'My Projects',
+                    (('alpha/tool', 5), ('beta/notes', 1), rest),
+                ),
+            )
+
+        with t.subTest('the rest row after the folded row'):
+            owned = [(f'alpha/repo-{index}', 20 - index) for index in range(9)]
+            t.breakdown._owned = owned
+            t.breakdown.__dict__.pop('_my_projects', None)
+
+            ret = t.breakdown._my_projects
+
+            t.assertEqual(
+                ret.rows, (*owned[:8], ('1 more repository', 12), rest)
+            )
+
+        with t.subTest('the rest row alone'):
+            t.breakdown._owned = []
+            t.breakdown.__dict__.pop('_my_projects', None)
+
+            ret = t.breakdown._my_projects
+
+            t.assertEqual(ret, Group('My Projects', (rest,)))
+
+    def test__folded(t) -> None:
+        rows = [(f'upstream/repo-{index}', 20 - index) for index in range(11)]
+
+        with t.subTest('eight rows or fewer stay'):
+            ret = t.breakdown._folded(rows[:8])
+            t.assertEqual(ret, tuple(rows[:8]))
+
+        with t.subTest('the rows past eight fold into one'):
+            ret = t.breakdown._folded(rows)
+            t.assertEqual(ret, (*rows[:8], ('3 more repositories', 33)))
+
+        with t.subTest('one folded repository'):
+            ret = t.breakdown._folded(rows[:9])
+            t.assertEqual(ret, (*rows[:8], ('1 more repository', 12)))
+
+    def test__external(t) -> None:
+        t.breakdown._ranks = {'alpha': 1, 'beta': 2}
+        t.breakdown._ordered = [
+            ('upstream/library', 9),
+            ('other/tool', 2),
+            ('Alpha/tool', 5),
+            ('beta/notes', 4),
+        ]
+
+        ret = t.breakdown._external
+
+        t.assertEqual(ret, [('upstream/library', 9), ('other/tool', 2)])
+
+    def test__owned(t) -> None:
+        t.breakdown._ranks = {'alpha': 1, 'beta': 2}
+        t.breakdown._ordered = [
+            ('upstream/library', 9),
+            ('other/tool', 2),
+            ('Alpha/tool', 5),
+            ('beta/notes', 4),
+        ]
+
+        ret = t.breakdown._owned
+
+        t.assertEqual(ret, [('Alpha/tool', 5), ('beta/notes', 4)])
+
+    def test__rest_rows(t) -> None:
+        with t.subTest('a rest row above zero'):
+            t.breakdown._rest = 3
+            ret = t.breakdown._rest_rows
+            t.assertEqual(ret, (('Private and other work', 3),))
+
+        with t.subTest('no rest row at zero'):
+            t.breakdown._rest = 0
+            t.breakdown.__dict__.pop('_rest_rows', None)
+
+            ret = t.breakdown._rest_rows
+
+            t.assertEqual(ret, ())
+
+        with t.subTest('no rest row below zero'):
+            t.breakdown._rest = -1
+            t.breakdown.__dict__.pop('_rest_rows', None)
+
+            ret = t.breakdown._rest_rows
+
+            t.assertEqual(ret, ())
+
+    def test__ordered(t) -> None:
+        t.breakdown._ranks = {'alpha': 1, 'beta': 2}
+        t.breakdown._counts = {
+            'beta/big': 9,
+            'alpha/two': 2,
+            'alpha/one': 2,
+            'alpha/zeta': 7,
+            'upstream/early': 1,
+            'upstream/late': 9,
+        }
+
+        ret = t.breakdown._ordered
+
+        t.assertEqual(
+            ret,
+            [
+                ('upstream/late', 9),
+                ('upstream/early', 1),
+                ('alpha/zeta', 7),
+                ('alpha/one', 2),
+                ('alpha/two', 2),
+                ('beta/big', 9),
+            ],
+        )
+
+    def test__rank(t) -> None:
+        t.breakdown._ranks = {'alpha': 1, 'beta': 2}
+
+        with t.subTest('an account in LOGINS, without regard to case'):
+            ret = t.breakdown._rank(('Beta/notes', 1))
+            t.assertEqual(ret, 2)
+
+        with t.subTest('another owner'):
+            ret = t.breakdown._rank(('upstream/beta', 1))
+            t.assertEqual(ret, 0)
+
+    @patch(f'{SRC}.LOGINS', ('alpha', 'Beta'))
+    def test__ranks(t) -> None:
+        ret = t.breakdown._ranks
+        t.assertEqual(ret, {'alpha': 1, 'beta': 2})
+
+    def test__rest(t) -> None:
+        ret = t.breakdown._rest
+        t.assertEqual(ret, 3)
 
 
 class OneTwoFiveTests(TestCase):

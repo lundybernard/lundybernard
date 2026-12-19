@@ -4,6 +4,10 @@ The chart sums the contribution calendars of every account in LOGINS over the
 last WINDOW_DAYS complete UTC days. The chart omits the day in progress,
 whose counts are partial. The GitHub API token comes from the GH_TOKEN
 environment variable. The module uses the standard library only.
+
+Under the chart, a breakdown gives the count of each public repository:
+open source contributions beside the projects of the accounts in LOGINS.
+A private repository never gets a named row.
 """
 
 from argparse import ArgumentParser
@@ -18,6 +22,7 @@ from os import getenv
 from pathlib import Path
 from typing import NamedTuple
 from urllib.request import Request, urlopen
+from xml.sax.saxutils import escape
 
 LOGINS = ('lundybernard', '3M1LY-lb')
 WINDOW_DAYS = 31
@@ -29,6 +34,12 @@ ITEM_SERIES = (
     ('Pull requests', 'pullRequestContributions', 'prCursor'),
     ('Reviews', 'pullRequestReviewContributions', 'reviewCursor'),
     ('Issues', 'issueContributions', 'issueCursor'),
+)
+REPOSITORY_FIELDS = (
+    COMMIT_FIELD,
+    'pullRequestContributionsByRepository',
+    'pullRequestReviewContributionsByRepository',
+    'issueContributionsByRepository',
 )
 UNREAD_COMMITS = 'a repository holds more commits than one page'
 QUERY = """
@@ -46,7 +57,9 @@ query(
         weeks { contributionDays { date contributionCount } }
       }
       commitContributionsByRepository(maxRepositories: 100) {
+        repository { nameWithOwner isPrivate }
         contributions(first: 100) {
+          totalCount
           pageInfo { hasNextPage }
           nodes { occurredAt commitCount }
         }
@@ -62,6 +75,18 @@ query(
       issueContributions(first: 100, after: $issueCursor) {
         pageInfo { hasNextPage endCursor }
         nodes { occurredAt }
+      }
+      pullRequestContributionsByRepository(maxRepositories: 100) {
+        repository { nameWithOwner isPrivate }
+        contributions(first: 1) { totalCount }
+      }
+      pullRequestReviewContributionsByRepository(maxRepositories: 100) {
+        repository { nameWithOwner isPrivate }
+        contributions(first: 1) { totalCount }
+      }
+      issueContributionsByRepository(maxRepositories: 100) {
+        repository { nameWithOwner isPrivate }
+        contributions(first: 1) { totalCount }
       }
     }
   }
@@ -91,12 +116,28 @@ CHAR_WIDTH = 6.6
 ENTRY_GAP = 26
 MUTED = '#8b949e'
 FONT = 'Segoe UI, Helvetica, Arial, sans-serif'
+BREAKDOWN_TITLE = 'Contributions by Project'
+OPEN_SOURCE_HEADING = 'Open Source Contributions'
+MY_PROJECTS_HEADING = 'My Projects'
+REST_LABEL = 'Private and other work'
+GROUP_ROWS = 8
+ROW_HEIGHT = 24
+COLUMN_GAP = 48
+COUNT_WIDTH = 60
+NAME_CHAR_WIDTH = 7.6  # a capital letter at font size 12
+BREAKDOWN_PAD = 20
 
 PLOT_WIDTH = WIDTH - PAD_LEFT - PAD_RIGHT
 PLOT_HEIGHT = HEIGHT - PAD_TOP - PAD_BOTTOM
 PLOT_BOTTOM = HEIGHT - PAD_BOTTOM
 DAY_LABEL_Y = PLOT_BOTTOM + 22
 LEGEND_Y = HEIGHT - 12
+RULE_Y = HEIGHT + 16
+SECTION_TITLE_Y = RULE_Y + 32
+HEADING_Y = SECTION_TITLE_Y + 32
+COLUMN_WIDTH = (PLOT_WIDTH - COLUMN_GAP) // 2
+COLUMN_LEFTS = (PAD_LEFT, PAD_LEFT + COLUMN_WIDTH + COLUMN_GAP)
+NAME_CHARS = int((COLUMN_WIDTH - COUNT_WIDTH) / NAME_CHAR_WIDTH)
 
 
 class Point(NamedTuple):
@@ -106,6 +147,13 @@ class Point(NamedTuple):
     y: float
     day: str
     count: int
+
+
+class Group(NamedTuple):
+    """One heading of the repository breakdown and its rows."""
+
+    heading: str
+    rows: tuple[tuple[str, int], ...]
 
 
 class ContributionCalendar:
@@ -202,6 +250,31 @@ class ContributionCalendar:
             for day in week['contributionDays']
         }
 
+    @cached_property
+    def repository_counts(self) -> dict[str, int]:
+        """Contribution count per public repository, keyed by owner/name.
+
+        The counts leave out every private repository.
+        """
+        counts: Counter[str] = Counter()
+        for repository, count in self._repository_contributions:
+            if not repository['isPrivate']:
+                counts[repository['nameWithOwner']] += count
+        return dict(counts)
+
+    @cached_property
+    def _repository_contributions(self) -> tuple[tuple[dict, int], ...]:
+        """Repository and count of each by-repository entry.
+
+        The by-repository fields repeat on every page, so only the first
+        page counts.
+        """
+        return tuple(
+            (entry['repository'], entry['contributions']['totalCount'])
+            for field in REPOSITORY_FIELDS
+            for entry in self.pages[0][field]
+        )  # fmt: skip
+
 
 class ContributionHistory:
     """Daily contribution totals across several GitHub accounts."""
@@ -255,6 +328,14 @@ class ContributionHistory:
             counts.update(calendar.daily_counts)
         return {day: counts[day] for day in self.window}
 
+    @cached_property
+    def repository_counts(self) -> dict[str, int]:
+        """Public repository counts, summed over the accounts."""
+        counts: Counter[str] = Counter()
+        for calendar in self.calendars:
+            counts.update(calendar.repository_counts)
+        return dict(counts)
+
 
 class ActivityChart:
     """SVG line chart of daily contribution counts."""
@@ -263,9 +344,11 @@ class ActivityChart:
         self,
         daily_counts: Mapping[str, int],
         series: Mapping[str, Mapping[str, int]],
+        repository_counts: Mapping[str, int],
     ) -> None:
         self.daily_counts = daily_counts
         self.series = series
+        self.repository_counts = repository_counts
 
     @cached_property
     def series_points(self) -> dict[str, tuple[Point, ...]]:
@@ -277,10 +360,15 @@ class ActivityChart:
     @cached_property
     def legend(self) -> tuple[tuple[str, int], ...]:
         """Label and window total per series, the daily total first."""
-        entries = [(TOTAL_LABEL, sum(self.daily_counts.values()))]
+        entries = [(TOTAL_LABEL, self._total)]
         for label in SERIES_STYLE:
             entries.append((label, sum(self.series[label].values())))
         return tuple(entries)
+
+    @cached_property
+    def _total(self) -> int:
+        """Sum of the daily totals over the window."""
+        return sum(self.daily_counts.values())
 
     @cached_property
     def ceiling(self) -> int:
@@ -335,12 +423,17 @@ class ActivityChart:
         elements = [
             (
                 f'<svg xmlns="http://www.w3.org/2000/svg"'
-                f' viewBox="0 0 {WIDTH} {HEIGHT}" width="{WIDTH}"'
-                f' height="{HEIGHT}" role="img" aria-label="{TITLE}">'
+                f' viewBox="0 0 {WIDTH} {self._height}" width="{WIDTH}"'
+                f' height="{self._height}" role="img" aria-label="{TITLE}">'
             ),
             (
                 f'<text x="{PAD_LEFT}" y="27" fill="{MUTED}"'
                 f' font-family="{FONT}" font-size="15">{TITLE}</text>'
+            ),
+            (
+                f'<text x="{WIDTH - PAD_RIGHT}" y="27" fill="{MUTED}"'
+                f' font-family="{FONT}" font-size="12"'
+                f' text-anchor="end">{self._subtitle}</text>'
             ),
             *self._gridlines(),
             self._total_fill(),
@@ -348,9 +441,32 @@ class ActivityChart:
             *self._total_series(),
             *self._day_labels(),
             *self._legend(),
+            *self._breakdown(),
             '</svg>',
         ]
         return '\n'.join(elements) + '\n'
+
+    @cached_property
+    def _height(self) -> int:
+        """Image height: the chart, then the breakdown if it has a group."""
+        if not self._tallest:
+            return HEIGHT
+        return HEADING_Y + ROW_HEIGHT * self._tallest + BREAKDOWN_PAD
+
+    @cached_property
+    def _tallest(self) -> int:
+        """Row count of the longest breakdown group, zero without groups."""
+        return max((len(group.rows) for group in self._groups), default=0)
+
+    @cached_property
+    def _groups(self) -> tuple[Group, ...]:
+        """Display groups of the repository breakdown."""
+        return Breakdown(self.repository_counts, self._total).groups
+
+    @cached_property
+    def _subtitle(self) -> str:
+        """Line beside the title that names every account in LOGINS."""
+        return f'Combined contributions of {" and ".join(LOGINS)}'
 
     def _gridlines(self) -> list[str]:
         """Return the horizontal rules and their y axis labels."""
@@ -475,6 +591,74 @@ class ActivityChart:
                 if index % LABEL_EVERY == 0 or index == last
         ]  # fmt: skip
 
+    def _breakdown(self) -> list[str]:
+        """Return a rule, the section title, and a column per group.
+
+        The groups fill the columns from the left, in order.
+        """
+        if not self._groups:
+            return []
+        elements = [
+            (
+                f'<line x1="{PAD_LEFT}" y1="{RULE_Y}"'
+                f' x2="{WIDTH - PAD_RIGHT}" y2="{RULE_Y}"'
+                f' stroke="{MUTED}" stroke-opacity="0.25"/>'
+            ),
+            (
+                f'<text x="{PAD_LEFT}" y="{SECTION_TITLE_Y}" fill="{MUTED}"'
+                f' font-family="{FONT}" font-size="15">'
+                f'{BREAKDOWN_TITLE}</text>'
+            ),
+        ]
+        for left, group in zip(COLUMN_LEFTS, self._groups):
+            elements.extend(self._column(group, left))
+        return elements
+
+    def _column(self, group: Group, left: int) -> list[str]:
+        """Return the heading and the rows of one group from a left edge."""
+        rows = '\n'.join(f'{name}: {count}' for name, count in group.rows)
+        elements = [
+            f'<g aria-label="{group.heading}">',
+            f'<desc>{escape(rows)}</desc>',
+            (
+                f'<text x="{left}" y="{HEADING_Y}" fill="{MUTED}"'
+                f' font-family="{FONT}" font-size="13"'
+                f' font-weight="600">{group.heading}</text>'
+            ),
+        ]
+        for line, (name, count) in enumerate(group.rows, start=1):
+            y = HEADING_Y + ROW_HEIGHT * line
+            elements.extend(self._row(name, count, left, y))
+        elements.append('</g>')
+        return elements
+
+    def _row(self, name: str, count: int, left: int, y: int) -> list[str]:
+        """Return the name at the left edge, the count at the right edge."""
+        text = escape(self._fitted(name))
+        return [
+            (
+                f'<text x="{left}" y="{y}" fill="{MUTED}"'
+                f' font-family="{FONT}" font-size="12">{text}</text>'
+            ),
+            (
+                f'<text x="{left + COLUMN_WIDTH}" y="{y}" fill="{MUTED}"'
+                f' font-family="{FONT}" font-size="12" text-anchor="end"'
+                f' style="font-variant-numeric: tabular-nums">'
+                f'{count:,}</text>'
+            ),
+        ]
+
+    @staticmethod
+    def _fitted(name: str) -> str:
+        """Return the name, cut to NAME_CHARS with an ellipsis if longer.
+
+        The limit keeps a name of average character width clear of the
+        count of its row. A name of very wide capitals can still reach it.
+        """
+        if len(name) <= NAME_CHARS:
+            return name
+        return name[: NAME_CHARS - 1] + '…'
+
 
 def _one_two_five(top: int) -> Iterator[int]:
     """Yield 1, 2, 5, 10, 20, and so on, until a step reaches top."""
@@ -485,6 +669,103 @@ def _one_two_five(top: int) -> Iterator[int]:
             if step >= top:
                 return
         power *= 10
+
+
+class Breakdown:
+    """Contribution counts per repository, in two display groups.
+
+    The open source group holds the repositories of other owners. The
+    group of the accounts in LOGINS follows. Its last row holds the rest
+    of the total when the rest is above zero.
+    """
+
+    def __init__(self, counts: Mapping[str, int], total: int) -> None:
+        self._counts = counts
+        self._total = total
+
+    @cached_property
+    def groups(self) -> tuple[Group, ...]:
+        """Display groups in order, each empty group left out."""
+        return tuple(
+            group
+            for group in (self._open_source, self._my_projects)
+                if group.rows
+        )  # fmt: skip
+
+    @cached_property
+    def _open_source(self) -> Group:
+        """Group of each repository that no account in LOGINS owns."""
+        return Group(OPEN_SOURCE_HEADING, self._folded(self._external))
+
+    @cached_property
+    def _my_projects(self) -> Group:
+        """Group of each repository of the accounts, then the rest row."""
+        return Group(
+            MY_PROJECTS_HEADING, (*self._folded(self._owned), *self._rest_rows)
+        )
+
+    @staticmethod
+    def _folded(
+        rows: Sequence[tuple[str, int]],
+    ) -> tuple[tuple[str, int], ...]:
+        """Return the first rows of a group, the rest folded into one row."""
+        if len(rows) <= GROUP_ROWS:
+            return tuple(rows)
+        folded = rows[GROUP_ROWS:]
+        noun = 'repository' if len(folded) == 1 else 'repositories'
+        label = f'{len(folded)} more {noun}'
+        return (*rows[:GROUP_ROWS], (label, sum(count for _, count in folded)))
+
+    @cached_property
+    def _external(self) -> list[tuple[str, int]]:
+        """Ordered rows whose owner is not an account in LOGINS."""
+        return [
+            row
+            for row in self._ordered
+                if not self._rank(row)
+        ]  # fmt: skip
+
+    @cached_property
+    def _owned(self) -> list[tuple[str, int]]:
+        """Ordered rows whose owner is an account in LOGINS."""
+        return [
+            row
+            for row in self._ordered
+                if self._rank(row)
+        ]  # fmt: skip
+
+    @cached_property
+    def _rest_rows(self) -> tuple[tuple[str, int], ...]:
+        """The rest row, or no row when the rest is not above zero."""
+        if self._rest > 0:
+            return ((REST_LABEL, self._rest),)
+        return ()
+
+    @cached_property
+    def _ordered(self) -> list[tuple[str, int]]:
+        """Every row by owner rank, then count, largest first, then name."""
+        return sorted(
+            self._counts.items(),
+            key=lambda row: (self._rank(row), -row[1], row[0]),
+        )
+
+    def _rank(self, row: tuple[str, int]) -> int:
+        """Return the place of the row owner in LOGINS from 1, else 0."""
+        owner = row[0].partition('/')[0].casefold()
+        return self._ranks.get(owner, 0)
+
+    @cached_property
+    def _rest(self) -> int:
+        """Part of the total that no named row holds."""
+        return self._total - sum(self._counts.values())
+
+    @cached_property
+    def _ranks(self) -> dict[str, int]:
+        """Place in LOGINS from 1 of each casefolded login."""
+        return {
+            login.casefold(): rank
+            for rank, login in enumerate(LOGINS, start=1)
+        }
 
 
 class Curve:
@@ -569,7 +850,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         end,
         getenv('GH_TOKEN', ''),
     )
-    chart = ActivityChart(history.daily_totals, history.series)
+    chart = ActivityChart(
+        history.daily_totals, history.series, history.repository_counts
+    )
     Path(args.out).write_text(chart.svg, encoding='utf-8')
 
 
